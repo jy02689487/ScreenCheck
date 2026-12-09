@@ -78,7 +78,6 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
         guard isBusy, stream == nil else { return }
 
         let configuration = SCStreamConfiguration()
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 5)
         configuration.capturesAudio = false
         let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
         backgroundFrames = 0
