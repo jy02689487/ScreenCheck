@@ -1,0 +1,42 @@
+name: Build iPhone test app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build for physical iPhones
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -project ScreenCheck.xcodeproj \
+            -target ScreenCheck -configuration Release \
+            -sdk iphoneos -arch arm64 \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/screencheck-build" \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package for AltStore
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/screencheck-build/ScreenCheck.app"
+          test -x "$app/ScreenCheck"
+          xcrun lipo -verify_arch arm64 "$app/ScreenCheck"
+          mkdir -p "$RUNNER_TEMP/screencheck-package/Payload"
+          ditto "$app" "$RUNNER_TEMP/screencheck-package/Payload/ScreenCheck.app"
+          cd "$RUNNER_TEMP/screencheck-package"
+          ditto -c -k --keepParent Payload "$GITHUB_WORKSPACE/ScreenCheck.ipa"
+          unzip -t "$GITHUB_WORKSPACE/ScreenCheck.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScreenCheck-iPhone
+          path: ScreenCheck.ipa
+          if-no-files-found: error
