@@ -95,7 +95,7 @@ struct CheckView: View {
                     LabeledContent("本次已分析画面", value: "\(check.analyzedFrames)")
                 }
                 Section {
-                    Text("开始采集后，切回小鹰看看，把实时画面全屏显示并保持亮屏。画面尽量能看到一个人的全身。")
+                    Text("开始采集后，切回小鹰看看，保持和区域设置时相同的实时预览布局，并保持亮屏。")
                     Text("监控画面中断时，请重新打开实时画面，并确认「最近分析」的时间有更新。")
                     Text("画面在手机上处理。跌倒提醒为试用功能，可能误报或漏报。")
                 }
@@ -328,11 +328,15 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
                 if sampleCare {
                     let events = self.careTracker.update(pose: pose, bedFace: bedFace, brightness: light,
                                                          regions: configuredRegions, at: observedAt)
-                    if pose != nil || bedFace != nil {
-                        let activity = self.careTracker.activity(for: pose, bedFace: bedFace, regions: configuredRegions)
+                    let activity = self.careTracker.activity(for: pose, bedFace: bedFace, regions: configuredRegions)
+                    let checkOtherView = configuredRegions.toilet.map {
+                        configuredRegions.secondVideo?.contains($0) == true
+                    } ?? false
+                    if activity == .atToilet || (!checkOtherView && (pose != nil || bedFace != nil)) {
                         self.observeActivity(activity, pose: pose, at: observedAt)
                     } else {
-                        self.checkPersonPresence(in: pixelBuffer, source: configuredRegions.video, at: observedAt)
+                        self.checkPersonPresence(in: pixelBuffer, regions: configuredRegions, pose: pose,
+                                                 knownActivity: activity, at: observedAt)
                     }
                     for event in events {
                         guard event.kind == .possibleDanger else {
@@ -399,17 +403,22 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
     }
 
     @MainActor
-    private func checkPersonPresence(in frame: CVPixelBuffer, source: CGRect?, at date: Date) {
+    private func checkPersonPresence(in frame: CVPixelBuffer, regions: CareRegions, pose: BodyPose?,
+                                     knownActivity: CareActivity, at date: Date) {
         guard presenceRequest == nil else { return }
         let request = UUID()
         presenceRequest = request
         Task { [weak self] in
-            let activity = await SceneDetector.personPresence(in: frame, source: source)
+            let activity = await SceneDetector.personPresence(in: frame, regions: regions)
             guard let self, self.presenceRequest == request else { return }
             self.presenceRequest = nil
             guard self.isRunning, date >= self.lastActivitySample,
                   Date.now.timeIntervalSince(date) < 3.5 else { return }
-            self.observeActivity(activity, pose: nil, at: date)
+            if activity == .atToilet || knownActivity == .unclear {
+                self.observeActivity(activity, pose: nil, at: date)
+            } else {
+                self.observeActivity(knownActivity, pose: pose, at: date)
+            }
         }
     }
 
@@ -747,13 +756,15 @@ struct CareCoverage: Codable {
 
 struct CareRegions: Codable, Equatable {
     enum Area: String, CaseIterable, Identifiable {
-        case video = "监控画面"
+        case video = "画面一"
+        case secondVideo = "画面二"
         case bed = "床"
         case toilet = "马桶"
         var id: Self { self }
         var color: Color {
             switch self {
             case .video: .blue
+            case .secondVideo: .teal
             case .bed: .yellow
             case .toilet: .purple
             }
@@ -761,13 +772,17 @@ struct CareRegions: Codable, Equatable {
     }
 
     var video: CGRect?
+    var secondVideo: CGRect?
     var bed: CGRect?
     var toilet: CGRect?
+
+    var videoSources: [CGRect] { [video, secondVideo].compactMap { $0 } }
 
     subscript(area: Area) -> CGRect? {
         get {
             switch area {
             case .video: video
+            case .secondVideo: secondVideo
             case .bed: bed
             case .toilet: toilet
             }
@@ -775,6 +790,7 @@ struct CareRegions: Codable, Equatable {
         set {
             switch area {
             case .video: video = newValue
+            case .secondVideo: secondVideo = newValue
             case .bed: bed = newValue
             case .toilet: toilet = newValue
             }
@@ -783,8 +799,9 @@ struct CareRegions: Codable, Equatable {
 
     var canSave: Bool {
         guard let video else { return false }
-        if let bed, !video.contains(bed) { return false }
-        if let toilet, !video.contains(toilet) { return false }
+        if let secondVideo, !video.intersection(secondVideo).isEmpty { return false }
+        if let bed, !videoSources.contains(where: { $0.contains(bed) }) { return false }
+        if let toilet, !videoSources.contains(where: { $0.contains(toilet) }) { return false }
         if let bed, let toilet, bed.intersects(toilet) { return false }
         return true
     }
@@ -1223,51 +1240,89 @@ private enum SceneDetector {
         }
     }
 
-    static func scan(_ image: CGImage, source: CGRect?) async throws -> [SceneObject] {
+    static func scan(_ image: CGImage, sources: [CGRect]) async throws -> [SceneObject] {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                continuation.resume(with: Result { try detect(in: image, source: source) })
+                continuation.resume(with: Result {
+                    if sources.isEmpty { return try detect(in: image, source: nil) }
+                    return try sources.flatMap { try detect(in: image, source: $0) }
+                })
             }
         }
     }
 
-    static func personPresence(in frame: CVPixelBuffer, source: CGRect?) async -> CareActivity {
+    static func personPresence(in frame: CVPixelBuffer, regions: CareRegions) async -> CareActivity {
         await withCheckedContinuation { continuation in
             queue.async {
-                let activity: CareActivity
-                do {
-                    activity = try containsPerson(in: frame, source: source) ? .personVisible : .unclear
-                } catch {
-                    activity = .presenceUnavailable
-                }
-                continuation.resume(returning: activity)
+                continuation.resume(returning: detectPerson(in: frame, regions: regions))
             }
         }
     }
 
-    private static func containsPerson(in frame: CVPixelBuffer, source: CGRect?) throws -> Bool {
-        guard let image = CareFrame.thumbnail(frame) else { throw Failure.cropUnavailable }
+    private static func detectPerson(in frame: CVPixelBuffer, regions: CareRegions) -> CareActivity {
+        guard let image = CareFrame.thumbnail(frame) else { return .presenceUnavailable }
         let full = CGRect(x: 0, y: 0, width: 1, height: 1)
-        let regions: [CGRect]
-        if let source {
-            regions = [source]
+        var sources = regions.videoSources
+        if !sources.isEmpty {
+            // Check the commode view first so a person in the other view cannot hide this result.
+            if let toilet = regions.toilet, let index = sources.firstIndex(where: { $0.contains(toilet) }) {
+                let toiletSource = sources.remove(at: index)
+                sources.insert(toiletSource, at: 0)
+            }
         } else if image.height > image.width {
             // Overlapping crops retain more detail in stacked portrait video feeds.
-            let offsets: [CGFloat] = [0.05, 0.30, 0.55]
-            regions = offsets.map { CGRect(x: 0, y: $0, width: 1, height: 0.45) } + [full]
+            let offsets: [CGFloat] = [0.10, 0.36, 0.56]
+            sources = offsets.map { CGRect(x: 0, y: $0, width: 1, height: 0.44) } + [full]
         } else {
-            regions = [full]
+            sources = [full]
         }
-        for region in regions {
-            let (crop, _) = try croppedImage(image, to: region)
-            if try recognizeObjects(in: crop).contains(where: { observation in
-                guard let label = observation.labels.first else { return false }
-                return label.identifier.lowercased() == "person" && min(observation.confidence, label.confidence) >= 0.35
-            }) {
-                return true
+
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        var detected = false
+        var analyzed = false
+        for source in sources {
+            guard !detected || regions.toilet.map({ source.contains($0) }) == true else { continue }
+            guard let (crop, frame) = try? croppedImage(image, to: source) else { continue }
+            func activity(for boxes: [CGRect]) -> CareActivity? {
+                for box in boxes {
+                    let local = CareRegions.toVision(box)
+                    let rect = CGRect(x: (frame.minX + local.minX * frame.width) / width,
+                                      y: (frame.minY + local.minY * frame.height) / height,
+                                      width: local.width * frame.width / width, height: local.height * frame.height / height)
+                    detected = true
+                    if let toilet = regions.toilet, source.contains(toilet) {
+                        let lowerCenter = CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.72)
+                        if toilet.contains(lowerCenter) { return .atToilet }
+                    }
+                }
+                return nil
+            }
+
+            if let boxes = try? upperBodyBoxes(in: crop) {
+                analyzed = true
+                if let match = activity(for: boxes) { return match }
+            }
+            if detected, regions.toilet.map({ source.contains($0) }) != true { return .personVisible }
+            if let objects = try? recognizeObjects(in: crop) {
+                analyzed = true
+                let boxes = objects.compactMap { observation -> CGRect? in
+                    guard let label = observation.labels.first, label.identifier.lowercased() == "person",
+                          min(observation.confidence, label.confidence) >= 0.35 else { return nil }
+                    return observation.boundingBox
+                }
+                if let match = activity(for: boxes) { return match }
             }
         }
-        return false
+        if detected { return .personVisible }
+        return analyzed ? .unclear : .presenceUnavailable
+    }
+
+    private static func upperBodyBoxes(in image: CGImage) throws -> [CGRect] {
+        let request = VNDetectHumanRectanglesRequest()
+        request.upperBodyOnly = true
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        return (request.results ?? []).filter { $0.confidence >= 0.60 }.map(\.boundingBox)
     }
 
     private static func croppedImage(_ image: CGImage, to normalized: CGRect) throws -> (CGImage, CGRect) {
@@ -1328,13 +1383,18 @@ private enum SceneDetector {
         }
         let important = objects.filter { $0.region != nil }
         let other = objects.filter { $0.region == nil }.prefix(10)
+        let people = ((try? upperBodyBoxes(in: crop)) ?? []).compactMap { box -> SceneObject? in
+            let rect = inScreenshot(CareRegions.toVision(box))
+            if objects.contains(where: { $0.label == "人" && $0.rect.intersects(rect) }) { return nil }
+            return SceneObject(label: "上半身", region: nil, color: .cyan, rect: rect)
+        }
         let faces = CareFrame.visibleFaces(in: crop, singleOnly: false).map {
             SceneObject(label: "头脸", region: nil, color: .red, rect: inScreenshot(CareRegions.toVision($0.rect)))
         }
         let shoes = footwear(in: crop).map {
             SceneObject(label: "疑似鞋／拖鞋", region: nil, color: .mint, rect: inScreenshot($0))
         }
-        return (important + faces + shoes + Array(other)).filter { !$0.rect.isNull && !$0.rect.isEmpty }
+        return (important + people + faces + shoes + Array(other)).filter { !$0.rect.isNull && !$0.rect.isEmpty }
     }
 
     private static func footwear(in image: CGImage) -> [CGRect] {
@@ -1412,10 +1472,8 @@ struct CareCalibrationView: View {
                     selectionImage(image)
                     Button("重新获取监控画面") { check.requestCalibrationImage() }
                         .disabled(!check.isRunning)
-                    if draft.video == nil {
-                        Text("双画面请先框床所在的那一路。框好后会重新识别，可直接点下方候选。")
-                            .font(.footnote)
-                    }
+                    Text("双画面请用「画面一」框床所在的那一路，再用「画面二」框另一路。两框对齐视频边缘。")
+                        .font(.footnote)
                     ForEach(objects.filter { $0.region != nil }) { object in
                         if let region = object.region {
                             Button("使用这个\(region.rawValue)框") {
@@ -1426,7 +1484,7 @@ struct CareCalibrationView: View {
                         }
                     }
                     if !draft.canSave && draft.video != nil {
-                        Text("请调整床或马桶框，使它们位于视频框内且互不重叠。")
+                        Text("两路画面不能重叠。床和马桶各自放在对应的视频框内。")
                             .font(.footnote)
                     }
                     if draft[area] != nil {
@@ -1435,9 +1493,9 @@ struct CareCalibrationView: View {
                     Button("保存区域") { check.saveRegions(draft) }
                         .disabled(!draft.canSave)
                 } footer: {
-                    Text("核对黄色和紫色框后保存。鞋、头脸等仅作画面标注。漏检或框偏了，可选相应类别重新拖框。")
+                    Text("便椅漏检时，选择「马桶」，框住便椅座位和坐下时的腰部位置，再保存。")
                 }
-                .task(id: draft.video) {
+                .task(id: draft.videoSources) {
                     await scan(image)
                 }
             } else {
@@ -1466,12 +1524,12 @@ struct CareCalibrationView: View {
         isScanning = true
         scanError = nil
         objects = []
-        let source = draft.video
+        let sources = draft.videoSources
         do {
-            let detected = try await SceneDetector.scan(image, source: source)
-            guard !Task.isCancelled, source == draft.video else { return }
+            let detected = try await SceneDetector.scan(image, sources: sources)
+            guard !Task.isCancelled, sources == draft.videoSources else { return }
             objects = detected
-            if source != nil {
+            if !sources.isEmpty {
                 for region in [CareRegions.Area.bed, .toilet] where draft[region] == nil {
                     let candidates = detected.filter { $0.region == region }
                     if candidates.count == 1, let candidate = candidates.first {
@@ -1482,7 +1540,7 @@ struct CareCalibrationView: View {
                 }
             }
         } catch {
-            guard !Task.isCancelled, source == draft.video else { return }
+            guard !Task.isCancelled, sources == draft.videoSources else { return }
             scanError = error.localizedDescription
         }
         isScanning = false

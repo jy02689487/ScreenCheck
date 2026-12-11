@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.8</string>
+	<string>0.9</string>
 	<key>CFBundleVersion</key>
-	<string>8</string>
+	<string>9</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>在手机上分析已共享的监控画面，识别疑似跌倒、异常和日常活动。</string>
 	<key>UIBackgroundModes</key>
