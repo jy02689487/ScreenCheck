@@ -30,7 +30,7 @@
         };
         A00000000000000000000003 = {
             isa = PBXGroup;
-            children = (A00000000000000000000005, A00000000000000000000007, A00000000000000000000004,);
+            children = (A00000000000000000000005, A00000000000000000000007, A00000000000000000000010, A00000000000000000000004,);
             sourceTree = "<group>";
         };
         A00000000000000000000004 = {
@@ -60,7 +60,7 @@
         A00000000000000000000008 = {
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
-            files = (A0000000000000000000000B,);
+            files = (A0000000000000000000000B, A00000000000000000000011,);
             runOnlyForDeploymentPostprocessing = 0;
         };
         A00000000000000000000009 = {
@@ -78,6 +78,16 @@
         A0000000000000000000000B = {
             isa = PBXBuildFile;
             fileRef = A00000000000000000000005;
+        };
+        A00000000000000000000010 = {
+            isa = PBXFileReference;
+            lastKnownFileType = file.mlmodel;
+            path = YOLOv3TinyInt8LUT.mlmodel;
+            sourceTree = "<group>";
+        };
+        A00000000000000000000011 = {
+            isa = PBXBuildFile;
+            fileRef = A00000000000000000000010;
         };
         A0000000000000000000000C = {
             isa = XCBuildConfiguration;
