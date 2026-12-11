@@ -1,6 +1,8 @@
 import Combine
 import CoreMedia
 import CoreImage
+import CoreML
+import ImageIO
 import ScreenCaptureKit
 import SwiftUI
 import UIKit
@@ -30,10 +32,10 @@ struct CheckView: View {
                         if check.isRunning {
                             if let latest = check.lastSessionAnalysis {
                                 let fresh = max(context.date, .now).timeIntervalSince(latest) < 12
-                                LabeledContent("画面分析", value: fresh ? "刚收到分析结果" : "近期无新结果")
+                                LabeledContent("画面分析", value: fresh ? "刚收到分析结果" : "等待实时画面")
                                 LabeledContent("最近分析", value: latest.formatted(date: .omitted, time: .standard))
                                 if !fresh {
-                                    Text("切回小鹰看看实时画面，确认采集能继续。")
+                                    Text("查看 ScreenCheck 时会暂停画面分析。切回小鹰看看实时预览后，再查看这个时间是否更新。")
                                         .font(.footnote).foregroundStyle(.secondary)
                                 }
                             } else {
@@ -48,6 +50,9 @@ struct CheckView: View {
                 }
                 Section("现在在做什么") {
                     CareActivityRow(observation: check.lastActivity, monitoring: check.isRunning)
+                    if check.regions.bed == nil {
+                        NavigationLink("设置床区以开启睡眠估计") { CareCalibrationView(check: check) }
+                    }
                 }
                 Section("异常提醒") {
                     NavigationLink {
@@ -68,10 +73,10 @@ struct CheckView: View {
                     NavigationLink {
                         CareCalibrationView(check: check)
                     } label: {
-                        LabeledContent("设置监控区域", value: check.regions.fullyConfigured ? "已设置" : "待设置")
+                        LabeledContent("设置监控区域", value: check.regions.setupLabel)
                     }
-                    if !check.regions.fullyConfigured {
-                        Text("框好画面、床和马桶后，才能记录床区、马桶区活动及床区外持续低位。")
+                    if check.regions.bed == nil {
+                        Text("打开区域设置，识别画面后核对黄色床框。保存后即可尝试识别床上休息。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -296,6 +301,13 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
         let observedAt = Date()
         poseQueue.async { [weak self] in
             let result = Result { try BodyPose.measure(in: pixelBuffer, region: configuredRegions.video) }
+            let pose = try? result.get()
+            let bedFace: BedFace?
+            if sampleCare, case .success(.none) = result, let bed = configuredRegions.bed {
+                bedFace = CareFrame.bedFace(pixelBuffer, in: bed)
+            } else {
+                bedFace = nil
+            }
             let light = sampleCare ? CareFrame.brightness(pixelBuffer, in: configuredRegions.video) : nil
             let preview = capturePreview ? CareFrame.thumbnail(pixelBuffer) : nil
             DispatchQueue.main.async { [weak self] in
@@ -312,10 +324,9 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
                     self.needsCalibrationImage = false
                 }
                 if sampleCare {
-                    let pose = try? result.get()
-                    let events = self.careTracker.update(pose: pose, brightness: light,
+                    let events = self.careTracker.update(pose: pose, bedFace: bedFace, brightness: light,
                                                          regions: configuredRegions, at: observedAt)
-                    let activity = self.careTracker.activity(for: pose, regions: configuredRegions)
+                    let activity = self.careTracker.activity(for: pose, bedFace: bedFace, regions: configuredRegions)
                     if let observation = self.activityTracker.observe(activity, pose: pose, at: observedAt) {
                         self.lastActivity = observation
                     }
@@ -714,8 +725,8 @@ struct CareRegions: Codable, Equatable {
         var color: Color {
             switch self {
             case .video: .blue
-            case .bed: .green
-            case .toilet: .orange
+            case .bed: .yellow
+            case .toilet: .purple
             }
         }
     }
@@ -741,9 +752,20 @@ struct CareRegions: Codable, Equatable {
         }
     }
 
-    var fullyConfigured: Bool {
-        guard let video, let bed, let toilet else { return false }
-        return video.contains(bed) && video.contains(toilet) && !bed.intersects(toilet)
+    var canSave: Bool {
+        guard let video else { return false }
+        if let bed, !video.contains(bed) { return false }
+        if let toilet, !video.contains(toilet) { return false }
+        if let bed, let toilet, bed.intersects(toilet) { return false }
+        return true
+    }
+
+    var fullyConfigured: Bool { canSave && bed != nil && toilet != nil }
+
+    var setupLabel: String {
+        if fullyConfigured { return "已设置" }
+        if bed != nil { return "已设置床区" }
+        return "床区待设置"
     }
 
     static func toVision(_ rect: CGRect) -> CGRect {
@@ -751,14 +773,69 @@ struct CareRegions: Codable, Equatable {
     }
 }
 
+private struct BedFace {
+    // Coordinates in the same normalized screen space as the saved regions.
+    let position: CGPoint
+    let isSideways: Bool
+}
+
 private enum CareFrame {
     static let context = CIContext(options: [.cacheIntermediates: false])
 
     static func thumbnail(_ frame: CVPixelBuffer) -> CGImage? {
         let image = CIImage(cvPixelBuffer: frame)
-        let factor = min(1, 640 / max(image.extent.width, image.extent.height))
+        let factor = min(1, 1280 / max(image.extent.width, image.extent.height))
         let thumbnail = image.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
         return context.createCGImage(thumbnail, from: thumbnail.extent)
+    }
+
+    static func bedFace(_ frame: CVPixelBuffer, in rect: CGRect) -> BedFace? {
+        let normalized = CareRegions.toVision(rect)
+        let image = CIImage(cvPixelBuffer: frame)
+        let bounds = CGRect(x: normalized.minX * image.extent.width, y: normalized.minY * image.extent.height,
+                            width: normalized.width * image.extent.width, height: normalized.height * image.extent.height)
+            .integral.intersection(image.extent)
+        guard !bounds.isNull, bounds.width >= 48, bounds.height >= 48,
+              let crop = context.createCGImage(image, from: bounds) else { return nil }
+
+        guard let face = visibleFaces(in: crop).first else { return nil }
+        let position = CGPoint(
+            x: (bounds.minX + face.rect.midX * bounds.width) / image.extent.width,
+            y: 1 - (bounds.minY + face.rect.midY * bounds.height) / image.extent.height
+        )
+        return BedFace(position: position, isSideways: face.isSideways)
+    }
+
+    static func visibleFaces(in image: CGImage, singleOnly: Bool = true) -> [(rect: CGRect, isSideways: Bool)] {
+        // Try a quarter turn if a person's head lies sideways.
+        for orientation in [CGImagePropertyOrientation.up, .left, .right] {
+            let request = VNDetectFaceRectanglesRequest()
+            let handler = VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:])
+            do { try handler.perform([request]) } catch { continue }
+            let faces = (request.results ?? []).filter { $0.confidence >= 0.65 }
+            if singleOnly && faces.count > 1 { return [] }
+            if faces.isEmpty { continue }
+            return faces.map { face in
+                let box = face.boundingBox
+                let original: CGRect
+                switch orientation {
+                case .left:
+                    original = CGRect(x: box.minY, y: 1 - box.maxX, width: box.height, height: box.width)
+                case .right:
+                    original = CGRect(x: 1 - box.maxY, y: box.minX, width: box.height, height: box.width)
+                default:
+                    original = box
+                }
+                let sideways = face.roll.map { roll in
+                    switch orientation {
+                    case .left, .right: abs(roll.doubleValue) <= 0.45
+                    default: (1.10...2.04).contains(abs(roll.doubleValue))
+                    }
+                } ?? false
+                return (original, sideways)
+            }
+        }
+        return []
     }
 
     static func brightness(_ frame: CVPixelBuffer, in rect: CGRect?) -> Double? {
@@ -790,11 +867,12 @@ private struct CareTracker {
     private var sleepRecorded = false
     private var continuousSleepEvidence = false
     private var lastRestingPose: Date?
+    private var restingFromFace = false
     private var awayFromBedSince: Date?
     private var floorRest: (position: CGPoint, start: Date)?
     private var floorDangerRecorded = false
 
-    mutating func update(pose: BodyPose?, brightness: Double?, regions: CareRegions, at date: Date)
+    mutating func update(pose: BodyPose?, bedFace: BedFace?, brightness: Double?, regions: CareRegions, at date: Date)
         -> [(kind: CareEvent.Kind, date: Date)] {
         if let lastSample, !(0...3.5).contains(date.timeIntervalSince(lastSample)) {
             // Keep confirmed states, but do not add time across a monitoring gap.
@@ -812,28 +890,43 @@ private struct CareTracker {
         lastSample = date
         var events: [(kind: CareEvent.Kind, date: Date)] = []
         if let brightness, let light = updateLight(brightness, at: date) { events.append(light) }
-        guard regions.fullyConfigured else { return events }
         guard let pose else {
             toiletSince = nil
             toiletExitSince = nil
-            if lastRestingPose.map({ date.timeIntervalSince($0) > 8 }) ?? true {
+            awayFromBedSince = nil
+            floorRest = nil
+            if let bedFace {
+                let event = updateBed(inBed: true, restingPoint: bedFace.isSideways ? bedFace.position : nil,
+                                      fromFace: true, at: date)
+                if let event { events.append(event) }
+            } else if lastRestingPose.map({ date.timeIntervalSince($0) > 8 }) ?? true {
                 resting = nil
                 continuousSleepEvidence = false
             }
-            awayFromBedSince = nil
-            floorRest = nil
             return events
         }
         let atToilet = regions.toilet?.contains(pose.roomPosition) == true
         let inBed = regions.bed?.contains(pose.roomPosition) == true
-        if let event = updateToilet(atToilet, at: date) { events.append(event) }
-        if let event = updateBed(pose, inBed: inBed, at: date) { events.append(event) }
-        if let event = updateFloor(pose, outsideCareAreas: !inBed && !atToilet, at: date) { events.append(event) }
+        if regions.toilet != nil, let event = updateToilet(atToilet, at: date) { events.append(event) }
+        if regions.bed != nil,
+           let event = updateBed(inBed: inBed, restingPoint: pose.verticalFraction <= 0.60 ? pose.roomPosition : nil,
+                                 fromFace: false, at: date) {
+            events.append(event)
+        }
+        if regions.fullyConfigured, let event = updateFloor(pose, outsideCareAreas: !inBed && !atToilet, at: date) {
+            events.append(event)
+        }
         return events
     }
 
-    func activity(for pose: BodyPose?, regions: CareRegions) -> CareActivity {
-        guard let pose else { return .unclear }
+    func activity(for pose: BodyPose?, bedFace: BedFace?, regions: CareRegions) -> CareActivity {
+        guard let pose else {
+            guard let bedFace else { return .unclear }
+            if bedFace.isSideways {
+                return continuousSleepEvidence ? .possibleSleepFromFace : .restingWithCover
+            }
+            return .faceInBed
+        }
         if regions.bed?.contains(pose.roomPosition) == true {
             if continuousSleepEvidence { return .possibleSleep }
             return pose.verticalFraction <= 0.60 ? .lyingInBed : .inBed
@@ -888,7 +981,8 @@ private struct CareTracker {
         return nil
     }
 
-    private mutating func updateBed(_ pose: BodyPose, inBed: Bool, at date: Date) -> (CareEvent.Kind, Date)? {
+    private mutating func updateBed(inBed: Bool, restingPoint: CGPoint?, fromFace: Bool, at date: Date)
+        -> (CareEvent.Kind, Date)? {
         guard inBed else {
             resting = nil
             continuousSleepEvidence = false
@@ -901,13 +995,15 @@ private struct CareTracker {
             return (.leftBed, start)
         }
         awayFromBedSince = nil
-        guard pose.verticalFraction <= 0.60 else {
+        guard let restingPoint else {
             resting = nil
             continuousSleepEvidence = false
             return nil
         }
+        if restingFromFace != fromFace { resting = nil }
+        restingFromFace = fromFace
         lastRestingPose = date
-        let state = Self.stationary(pose.roomPosition, previous: resting, at: date)
+        let state = Self.stationary(restingPoint, previous: resting, at: date)
         resting = state
         continuousSleepEvidence = date.timeIntervalSince(state.start) >= 15 * 60
         guard continuousSleepEvidence, !sleepRecorded else { return nil }
@@ -986,10 +1082,10 @@ struct CareReportView: View {
                         LabeledContent("疑似跌倒", value: "\(count(.possibleFall, in: events)) 次")
                         LabeledContent("持续低位不动", value: check.regions.fullyConfigured || count(.possibleDanger, in: events) > 0
                                        ? "\(count(.possibleDanger, in: events)) 次" : "待设置区域")
-                        LabeledContent("马桶区停留", value: check.regions.fullyConfigured || count(.toilet, in: events) > 0
+                        LabeledContent("马桶区停留", value: check.regions.toilet != nil || count(.toilet, in: events) > 0
                                        ? "\(count(.toilet, in: events)) 次" : "待设置区域")
                         LabeledContent("疑似开灯 / 关灯", value: "\(count(.lightsOn, in: events)) / \(count(.lightsOff, in: events)) 次")
-                        LabeledContent("疑似入睡", value: check.regions.fullyConfigured || count(.possibleSleep, in: events) > 0
+                        LabeledContent("疑似入睡", value: check.regions.bed != nil || count(.possibleSleep, in: events) > 0
                                        ? "\(count(.possibleSleep, in: events)) 次" : "待设置区域")
                     }
                 }
@@ -1061,30 +1157,212 @@ struct CareAlertsView: View {
     }
 }
 
+private struct SceneObject: Identifiable {
+    let id = UUID()
+    let label: String
+    let region: CareRegions.Area?
+    let color: Color
+    let rect: CGRect
+}
+
+private enum SceneDetector {
+    private static let queue = DispatchQueue(label: "ScreenCheck.scene", qos: .userInitiated)
+    private static let model: VNCoreMLModel? = {
+        let bundle = Bundle.main
+        let name = "YOLOv3TinyInt8LUT"
+        let compiledURL: URL
+        if let bundled = bundle.url(forResource: name, withExtension: "mlmodelc") {
+            compiledURL = bundled
+        } else if let source = bundle.url(forResource: name, withExtension: "mlmodel"),
+                  let compiled = try? MLModel.compileModel(at: source) {
+            compiledURL = compiled
+        } else {
+            return nil
+        }
+        guard let model = try? MLModel(contentsOf: compiledURL) else { return nil }
+        return try? VNCoreMLModel(for: model)
+    }()
+
+    enum Failure: LocalizedError {
+        case modelUnavailable, cropUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .modelUnavailable: "安装包中的物体识别模型无法加载。"
+            case .cropUnavailable: "视频框太小，请重新框选视频区域。"
+            }
+        }
+    }
+
+    static func scan(_ image: CGImage, source: CGRect?) async throws -> [SceneObject] {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result { try detect(in: image, source: source) })
+            }
+        }
+    }
+
+    private static func detect(in image: CGImage, source: CGRect?) throws -> [SceneObject] {
+        guard let model else { throw Failure.modelUnavailable }
+        let normalized = source ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let limits = CGRect(x: 0, y: 0, width: width, height: height)
+        let frame = CGRect(x: normalized.minX * width, y: normalized.minY * height,
+                           width: normalized.width * width, height: normalized.height * height)
+            .integral.intersection(limits)
+        guard !frame.isNull, frame.width >= 48, frame.height >= 48, let crop = image.cropping(to: frame) else {
+            throw Failure.cropUnavailable
+        }
+
+        func inScreenshot(_ local: CGRect) -> CGRect {
+            CGRect(x: (frame.minX + local.minX * frame.width) / width,
+                   y: (frame.minY + local.minY * frame.height) / height,
+                   width: local.width * frame.width / width, height: local.height * frame.height / height)
+                .intersection(normalized)
+        }
+
+        let request = VNCoreMLRequest(model: model)
+        request.imageCropAndScaleOption = .scaleFill
+        let handler = VNImageRequestHandler(cgImage: crop, options: [:])
+        try handler.perform([request])
+        guard let observations = request.results as? [VNRecognizedObjectObservation] else {
+            throw Failure.modelUnavailable
+        }
+        let commonNames = ["person": "人", "chair": "椅子", "couch": "沙发", "dining table": "桌子",
+                           "bottle": "瓶子", "cup": "杯子", "cat": "猫", "dog": "狗",
+                           "backpack": "背包", "cell phone": "手机", "cellphone": "手机", "remote": "遥控器", "book": "书",
+                           "tv": "电视", "tvmonitor": "电视", "potted plant": "盆栽", "pottedplant": "盆栽",
+                           "teddy bear": "毛绒玩具", "teddybear": "毛绒玩具", "diningtable": "桌子", "sofa": "沙发"]
+        var objects: [SceneObject] = []
+        for observation in observations.sorted(by: { $0.confidence > $1.confidence }) {
+            guard let label = observation.labels.first else { continue }
+            let name = label.identifier.lowercased()
+            let region: CareRegions.Area? = name == "bed" ? .bed : name == "toilet" ? .toilet : nil
+            let confidence = min(observation.confidence, label.confidence)
+            guard confidence >= (region == nil ? 0.45 : 0.30) else { continue }
+            let rect = inScreenshot(CareRegions.toVision(observation.boundingBox))
+            guard !rect.isNull, rect.width > 0, rect.height > 0 else { continue }
+            objects.append(SceneObject(label: region?.rawValue ?? commonNames[name] ?? name,
+                                       region: region, color: region?.color ?? .cyan, rect: rect))
+        }
+        let important = objects.filter { $0.region != nil }
+        let other = objects.filter { $0.region == nil }.prefix(10)
+        let faces = CareFrame.visibleFaces(in: crop, singleOnly: false).map {
+            SceneObject(label: "头脸", region: nil, color: .red, rect: inScreenshot(CareRegions.toVision($0.rect)))
+        }
+        let shoes = footwear(in: crop).map {
+            SceneObject(label: "疑似鞋／拖鞋", region: nil, color: .mint, rect: inScreenshot($0))
+        }
+        return (important + faces + shoes + Array(other)).filter { !$0.rect.isNull && !$0.rect.isEmpty }
+    }
+
+    private static func footwear(in image: CGImage) -> [CGRect] {
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        let saliency = VNGenerateObjectnessBasedSaliencyImageRequest()
+        try? handler.perform([saliency])
+        var proposals = (saliency.results?.first?.salientObjects ?? []).map {
+            CareRegions.toVision($0.boundingBox)
+        }.filter { rect in
+            rect.width >= 0.045 && rect.height >= 0.055 && rect.width * rect.height <= 0.30
+        }
+        // Include small regions the saliency model might miss, such as shoes beside a bed.
+        for y in [0.0, 0.31, 0.62] {
+            for x in [0.0, 0.23, 0.46, 0.69] {
+                proposals.append(CGRect(x: x, y: y, width: 0.31, height: 0.38))
+            }
+        }
+        let labels: Set<String> = ["shoe", "shoes", "slipper", "slippers", "sandal", "sandals",
+                                   "footwear", "sneaker", "sneakers", "running shoe", "loafer"]
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        var found: [CGRect] = []
+        for rect in proposals {
+            if found.contains(where: {
+                let overlap = $0.intersection(rect)
+                return !overlap.isNull && overlap.width * overlap.height / (rect.width * rect.height) > 0.55
+            }) { continue }
+            let bounds = CGRect(x: rect.minX * width, y: rect.minY * height,
+                                width: rect.width * width, height: rect.height * height).integral
+            guard let crop = image.cropping(to: bounds) else { continue }
+            let classify = VNClassifyImageRequest()
+            let regionHandler = VNImageRequestHandler(cgImage: crop, options: [:])
+            guard (try? regionHandler.perform([classify])) != nil,
+                  let first = classify.results?.first, first.confidence >= 0.55 else { continue }
+            let categories = first.identifier.lowercased().split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "_", with: " ")
+            }
+            if categories.contains(where: { labels.contains($0) }) {
+                found.append(rect)
+                if found.count == 3 { break }
+            }
+        }
+        return found
+    }
+}
+
 struct CareCalibrationView: View {
     @ObservedObject var check: ScreenCheck
     @State private var draft = CareRegions()
     @State private var area = CareRegions.Area.video
     @State private var drag: CGRect?
     @State private var editing = false
+    @State private var objects: [SceneObject] = []
+    @State private var isScanning = false
+    @State private var scanError: String?
 
     var body: some View {
         Form {
             if let image = check.calibrationImage {
                 Section {
+                    if isScanning {
+                        ProgressView("正在识别画面")
+                    } else if let scanError {
+                        Text(scanError)
+                    } else if objects.isEmpty {
+                        Text("这张画面暂未识别到物体，可手动框选。")
+                    } else {
+                        Text("黄 床 · 红 头脸 · 紫 马桶 · 绿 疑似鞋")
+                            .font(.footnote)
+                    }
                     Picker("要框选的区域", selection: $area) {
                         ForEach(CareRegions.Area.allCases) { item in Text(item.rawValue).tag(item) }
                     }
                     .pickerStyle(.segmented)
                     selectionImage(image)
-                    Button("保存三个区域") { check.saveRegions(draft) }
-                        .disabled(!draft.fullyConfigured)
+                    Button("重新获取监控画面") { check.requestCalibrationImage() }
+                        .disabled(!check.isRunning)
+                    if draft.video == nil {
+                        Text("双画面请先框床所在的那一路。框好后会重新识别，可直接点下方候选。")
+                            .font(.footnote)
+                    }
+                    ForEach(objects.filter { $0.region != nil }) { object in
+                        if let region = object.region {
+                            Button("使用这个\(region.rawValue)框") {
+                                area = region
+                                draft[region] = object.rect
+                            }
+                            .disabled(draft.video == nil)
+                        }
+                    }
+                    if !draft.canSave && draft.video != nil {
+                        Text("请调整床或马桶框，使它们位于视频框内且互不重叠。")
+                            .font(.footnote)
+                    }
+                    if draft[area] != nil {
+                        Button("清除当前框选") { draft[area] = nil }
+                    }
+                    Button("保存区域") { check.saveRegions(draft) }
+                        .disabled(!draft.canSave)
                 } footer: {
-                    Text("从左上角拖到右下角。床和马桶框要分开，且都要在监控画面框里。")
+                    Text("核对黄色和紫色框后保存。鞋、头脸等仅作画面标注。漏检或框偏了，可选相应类别重新拖框。")
+                }
+                .task(id: draft.video) {
+                    await scan(image)
                 }
             } else {
                 Section {
-                    Text(check.regions.fullyConfigured ? "已保存监控画面、床和马桶区域。" : "先开始采集，再获取一张用来框选区域的画面。")
+                    Text(check.regions.bed != nil ? "床区已保存。摄像头位置或预览布局变动后，请重新框选。" : "先开始采集，再获取一张用来框选区域的画面。")
                     Button(check.needsCalibrationImage ? "重新等待监控画面" : "获取校准画面") {
                         draft = check.regions
                         editing = true
@@ -1103,6 +1381,33 @@ struct CareCalibrationView: View {
         }
     }
 
+    @MainActor
+    private func scan(_ image: CGImage) async {
+        isScanning = true
+        scanError = nil
+        objects = []
+        let source = draft.video
+        do {
+            let detected = try await SceneDetector.scan(image, source: source)
+            guard !Task.isCancelled, source == draft.video else { return }
+            objects = detected
+            if source != nil {
+                for region in [CareRegions.Area.bed, .toilet] where draft[region] == nil {
+                    let candidates = detected.filter { $0.region == region }
+                    if candidates.count == 1, let candidate = candidates.first {
+                        var proposed = draft
+                        proposed[region] = candidate.rect
+                        if proposed.canSave { draft = proposed }
+                    }
+                }
+            }
+        } catch {
+            guard !Task.isCancelled, source == draft.video else { return }
+            scanError = error.localizedDescription
+        }
+        isScanning = false
+    }
+
     private func selectionImage(_ image: CGImage) -> some View {
         GeometryReader { geometry in
             let size = geometry.size
@@ -1110,6 +1415,21 @@ struct CareCalibrationView: View {
                 Image(decorative: image, scale: 1)
                     .resizable()
                     .frame(width: size.width, height: size.height)
+                ForEach(objects) { object in
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(object.label)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 3)
+                            .background(object.color)
+                    }
+                    .frame(width: max(1, object.rect.width * size.width),
+                           height: max(1, object.rect.height * size.height), alignment: .topLeading)
+                    .overlay(Rectangle().strokeBorder(object.color, style: StrokeStyle(lineWidth: 1, dash: [3, 2])))
+                    .offset(x: object.rect.minX * size.width, y: object.rect.minY * size.height)
+                    .allowsHitTesting(false)
+                }
                 ForEach(CareRegions.Area.allCases) { item in
                     if let rect = item == area ? (drag ?? draft[item]) : draft[item] {
                         Rectangle()
@@ -1143,6 +1463,9 @@ struct CareCalibrationView: View {
 
 enum CareActivity: String {
     case lyingInBed = "在床上躺卧"
+    case restingWithCover = "疑似在床上休息"
+    case faceInBed = "床区看到头脸，姿态不清"
+    case possibleSleepFromFace = "疑似入睡（遮挡下估计）"
     case possibleSleep = "疑似入睡"
     case inBed = "在床区，身体直起或坐卧"
     case atToilet = "在马桶区域"
@@ -1157,6 +1480,8 @@ enum CareActivity: String {
         switch self {
         case .lyingInBed: "目前看到躺卧，是否睡着暂无法确认。"
         case .possibleSleep: "床区躺卧且约 15 分钟无明显动作，按画面估计。"
+        case .restingWithCover: "床区看到侧向头脸，身体被遮挡。"
+        case .possibleSleepFromFace: "床区侧向头脸约 15 分钟无明显移动，按画面估计。"
         case .atToilet: "根据位置识别，无法确认正在如厕。"
         case .unclear: "光线不足、被褥遮挡或画面中有多人时，可能无法判断。"
         default: nil
