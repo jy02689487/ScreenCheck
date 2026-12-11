@@ -18,48 +18,88 @@ struct ScreenCheckApp: App {
 
 struct CheckView: View {
     @StateObject private var check = ScreenCheck()
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("监控") {
                     Text(check.status)
-                    LabeledContent("后台画面帧数", value: "\(check.backgroundFrames)")
-                    if let lastFrame = check.lastBackgroundFrame {
-                        LabeledContent("最后一帧", value: lastFrame.formatted(date: .omitted, time: .standard))
+                    TimelineView(.periodic(from: .now, by: 5)) { context in
+                        if check.isRunning {
+                            if let latest = check.lastSessionAnalysis {
+                                let fresh = max(context.date, .now).timeIntervalSince(latest) < 12
+                                LabeledContent("画面分析", value: fresh ? "刚收到分析结果" : "近期无新结果")
+                                LabeledContent("最近分析", value: latest.formatted(date: .omitted, time: .standard))
+                                if !fresh {
+                                    Text("切回小鹰看看实时画面，确认采集能继续。")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                            } else {
+                                Text("请切回小鹰看看并打开实时画面，等待第一次分析。")
+                            }
+                        }
                     }
                     Button("开始整屏采集") { Task { await check.presentPicker() } }
                         .disabled(check.isBusy || check.isRunning)
                     Button("停止采集") { Task { await check.stop() } }
                         .disabled(!check.isRunning || check.isBusy)
                 }
-                Section("本地跌倒检测") {
-                    Text(check.detectionStatus)
-                    LabeledContent("已分析画面", value: "\(check.analyzedFrames)")
-                    LabeledContent("已发送告警", value: "\(check.alertCount)")
-                    if let lastAlert = check.lastAlert {
-                        LabeledContent("最近告警", value: lastAlert.formatted(date: .omitted, time: .standard))
+                Section("现在在做什么") {
+                    CareActivityRow(observation: check.lastActivity, monitoring: check.isRunning)
+                }
+                Section("异常提醒") {
+                    NavigationLink {
+                        CareAlertsView(check: check)
+                    } label: {
+                        LabeledContent("查看告警记录", value: "\(check.pendingAlertCount) 条待查看")
+                    }
+                    if let danger = check.careEvents.first(where: { $0.kind.isAlert }) {
+                        LabeledContent(danger.kind.title,
+                                       value: danger.date.formatted(date: .abbreviated, time: .shortened))
                     }
                     if let problem = check.alertProblem {
-                        Text(problem)
+                        Text(problem).foregroundStyle(.secondary)
                     }
                 }
                 Section("看护数据") {
                     NavigationLink("最近 12 小时") { CareReportView(check: check) }
-                    NavigationLink("设置监控区域") { CareCalibrationView(check: check) }
+                    NavigationLink {
+                        CareCalibrationView(check: check)
+                    } label: {
+                        LabeledContent("设置监控区域", value: check.regions.fullyConfigured ? "已设置" : "待设置")
+                    }
+                    if !check.regions.fullyConfigured {
+                        Text("框好画面、床和马桶后，才能记录床区、马桶区活动及床区外持续低位。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
-                Section("通知测试") {
+                Section("通知与声音") {
+                    LabeledContent("系统设置", value: check.notificationSettingsLabel)
+                    if check.notificationNeedsSetup, let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                        Button("打开系统设置") { openURL(settingsURL) }
+                    }
                     Button("10 秒后发送测试通知") {
                         Task { await check.armSoundTest() }
                     }
                     Text(check.notificationStatus)
                 }
+                Section("采集详情") {
+                    Text(check.detectionStatus)
+                    LabeledContent("本次已分析画面", value: "\(check.analyzedFrames)")
+                }
                 Section {
-                    Text("开始采集后，切回小鹰看看，尽量将实时画面全屏显示并保持亮屏。请确保画面中能看到一个人的全身。")
+                    Text("开始采集后，切回小鹰看看，把实时画面全屏显示并保持亮屏。画面尽量能看到一个人的全身。")
+                    Text("监控画面中断时，请重新打开实时画面，并确认「最近分析」的时间有更新。")
                     Text("画面在手机上处理。跌倒提醒为试用功能，可能误报或漏报。")
                 }
             }
             .navigationTitle("ScreenCheck")
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await check.refreshNotificationSettings()
+            }
         }
     }
 }
@@ -68,15 +108,17 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
     @Published private(set) var status = "等待开始"
     @Published private(set) var isBusy = false
     @Published private(set) var isRunning = false
-    @Published private(set) var backgroundFrames = 0
-    @Published private(set) var lastBackgroundFrame: Date?
     @Published private(set) var notificationStatus = "等待测试"
+    @Published private(set) var notificationSettingsLabel = "正在检查"
+    @Published private(set) var notificationNeedsSetup = false
+    @Published private(set) var lastSessionAnalysis: Date?
+    @Published private(set) var coverage = CareStore.load(CareCoverage.self, key: "care-coverage") ?? CareCoverage()
 
     @Published private(set) var detectionStatus = "等待采集"
     @Published private(set) var analyzedFrames = 0
-    @Published private(set) var alertCount = 0
-    @Published private(set) var lastAlert: Date?
     @Published private(set) var alertProblem: String?
+
+    @Published private(set) var lastActivity: CareActivityObservation?
 
     @Published private(set) var careEvents = CareStore.load([CareEvent].self, key: "care-events") ?? []
     @Published private(set) var regions = CareStore.load(CareRegions.self, key: "care-regions") ?? CareRegions()
@@ -84,18 +126,22 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
     @Published private(set) var needsCalibrationImage = false
 
     private var careTracker = CareTracker()
+    private var activityTracker = CareActivityTracker()
     private var lastCareSample = -Double.infinity
     private var regionRevision = UUID()
     private var calibrationReadyAt = Date.distantFuture
-    private var lastFallSignal = Date.distantPast
+    private var lastFallID: UUID?
+    private var lastCoverageSave: Date?
+
+    var pendingAlertCount: Int {
+        careEvents.filter(\.requiresReview).count
+    }
 
     private let poseQueue = DispatchQueue(label: "ScreenCheck.pose", qos: .userInitiated)
     private var detector = FallDetector()
     private var analysisInProgress = false
     private var captureID = UUID()
     private var lastAnalysisTime = -Double.infinity
-    private var alertsAuthorized = false
-
     private let picker = SCContentSharingPicker.shared
     private var stream: SCStream?
     private var lastPresentationTime = CMTime.invalid
@@ -107,14 +153,11 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
         isBusy = true
         alertProblem = nil
         do {
-            alertsAuthorized = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+            _ = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
         } catch {
-            alertsAuthorized = false
             alertProblem = "无法获取通知权限：\(error.localizedDescription)"
         }
-        if !alertsAuthorized, alertProblem == nil {
-            alertProblem = "检测仍会运行。请在设置中允许 ScreenCheck 的通知和声音。"
-        }
+        await refreshNotificationSettings()
         var settings = SCContentSharingPickerConfiguration()
         settings.showsMicrophoneControl = false
         picker.defaultConfiguration = settings
@@ -132,17 +175,17 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = false
         let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        backgroundFrames = 0
-        lastBackgroundFrame = nil
+        lastSessionAnalysis = nil
+        lastCoverageSave = nil
+        lastFallID = nil
         lastPresentationTime = .invalid
         lastAnalysisTime = -Double.infinity
         captureID = UUID()
         detector = FallDetector()
         careTracker = CareTracker()
+        resetActivity()
         lastCareSample = -Double.infinity
         analyzedFrames = 0
-        alertCount = 0
-        lastAlert = nil
         detectionStatus = "等待切回监控画面"
         stream = newStream
         status = "正在启动采集"
@@ -180,6 +223,7 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
     private func finish(_ message: String) {
         if isRunning {
             record(.monitoringStopped, at: .now)
+            saveCoverage()
         }
         stream = nil
         captureID = UUID()
@@ -225,13 +269,12 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
             guard self.stream === stream, UIApplication.shared.applicationState == .background,
                   timestamp.isValid, timestamp != lastPresentationTime else { return }
             lastPresentationTime = timestamp
-            backgroundFrames += 1
-            lastBackgroundFrame = .now
             let seconds = timestamp.seconds
             guard isRunning, !analysisInProgress, seconds.isFinite else { return }
             if seconds < lastAnalysisTime {
                 detector = FallDetector()
                 careTracker = CareTracker()
+                resetActivity()
                 lastCareSample = -Double.infinity
                 lastAnalysisTime = -Double.infinity
             }
@@ -260,17 +303,33 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
                 self.analysisInProgress = false
                 guard self.captureID == capture, self.isRunning, self.regionRevision == revision else { return }
                 self.consumeAnalysis(result, at: seconds)
+                if case .success = result,
+                   self.lastSessionAnalysis.map({ observedAt.timeIntervalSince($0) >= 0.95 || observedAt < $0 }) ?? true {
+                    self.observeCoverage(at: observedAt)
+                }
                 if self.needsCalibrationImage, let preview {
                     self.calibrationImage = preview
                     self.needsCalibrationImage = false
                 }
                 if sampleCare {
-                    for event in self.careTracker.update(pose: try? result.get(), brightness: light,
-                                                         regions: configuredRegions, at: observedAt) {
-                        self.record(event.kind, at: event.date)
-                        if event.kind == .possibleDanger, event.date.timeIntervalSince(self.lastFallSignal) >= 180 {
-                            self.sendCareAlert(.possibleDanger)
+                    let pose = try? result.get()
+                    let events = self.careTracker.update(pose: pose, brightness: light,
+                                                         regions: configuredRegions, at: observedAt)
+                    let activity = self.careTracker.activity(for: pose, regions: configuredRegions)
+                    if let observation = self.activityTracker.observe(activity, pose: pose, at: observedAt) {
+                        self.lastActivity = observation
+                    }
+                    for event in events {
+                        guard event.kind == .possibleDanger else {
+                            self.record(event.kind, at: event.date)
+                            continue
                         }
+                        let relatedFall = self.careEvents.first { $0.id == self.lastFallID }
+                        let merged = relatedFall.map {
+                            $0.delivery == .submitted && (0..<180).contains(event.date.timeIntervalSince($0.date))
+                        } ?? false
+                        let danger = self.record(.possibleDanger, at: event.date, delivery: merged ? .merged : .pending)
+                        if !merged { self.sendCareAlert(danger) }
                     }
                 }
             }
@@ -287,9 +346,9 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
                 detectionStatus = state.label
             }
             if state == .fall {
-                lastFallSignal = .now
-                record(.possibleFall, at: lastFallSignal)
-                sendCareAlert(.possibleFall)
+                let fall = record(.possibleFall, at: .now, delivery: .pending)
+                lastFallID = fall.id
+                sendCareAlert(fall)
             }
         case .failure:
             _ = detector.update(with: nil, at: seconds)
@@ -312,40 +371,99 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
         needsCalibrationImage = false
         regionRevision = UUID()
         careTracker = CareTracker()
+        resetActivity()
         detector = FallDetector()
     }
 
     @MainActor
-    private func record(_ kind: CareEvent.Kind, at date: Date) {
+    private func resetActivity() {
+        activityTracker = CareActivityTracker()
+        lastActivity = nil
+    }
+
+    @MainActor
+    private func observeCoverage(at date: Date) {
+        lastSessionAnalysis = date
+        coverage.observe(at: date)
+        if lastCoverageSave.map({ date.timeIntervalSince($0) < 0 || date.timeIntervalSince($0) >= 15 }) ?? true {
+            saveCoverage()
+        }
+    }
+
+    @MainActor
+    private func saveCoverage() {
+        CareStore.save(coverage, key: "care-coverage")
+        lastCoverageSave = .now
+    }
+
+    @MainActor
+    @discardableResult
+    private func record(_ kind: CareEvent.Kind, at date: Date, delivery: CareEvent.Delivery? = nil) -> CareEvent {
+        let event = CareEvent(kind: kind, date: date, delivery: delivery)
         let cutoff = Date.now.addingTimeInterval(-30 * 24 * 3600)
         var entries = careEvents.filter { $0.date >= cutoff }
-        entries.append(CareEvent(kind: kind, date: date))
+        entries.append(event)
         careEvents = Array(entries.sorted { $0.date > $1.date }.prefix(2000))
+        CareStore.save(careEvents, key: "care-events")
+        return event
+    }
+
+    @MainActor
+    func reviewAlert(_ id: UUID) {
+        guard let index = careEvents.firstIndex(where: { $0.id == id && $0.requiresReview }) else { return }
+        careEvents[index].reviewedAt = .now
         CareStore.save(careEvents, key: "care-events")
     }
 
     @MainActor
-    private func sendCareAlert(_ kind: CareEvent.Kind) {
-        guard alertsAuthorized else { return }
-        let capture = captureID
+    private func updateDelivery(_ delivery: CareEvent.Delivery, for id: UUID) {
+        guard let index = careEvents.firstIndex(where: { $0.id == id }) else { return }
+        careEvents[index].delivery = delivery
+        CareStore.save(careEvents, key: "care-events")
+    }
+
+    @MainActor
+    func refreshNotificationSettings() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        if Task.isCancelled { return }
+        let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .ephemeral
+        notificationNeedsSetup = !allowed || settings.alertSetting != .enabled || settings.soundSetting != .enabled
+        if !allowed {
+            notificationSettingsLabel = "未允许完整通知"
+        } else if settings.alertSetting != .enabled || settings.soundSetting != .enabled {
+            notificationSettingsLabel = "提醒样式或声音未开启"
+        } else {
+            notificationSettingsLabel = "已允许提醒与声音"
+            if alertProblem == "系统通知权限未开启。" { alertProblem = nil }
+        }
+    }
+
+    @MainActor
+    private func sendCareAlert(_ event: CareEvent) {
         Task { @MainActor in
-            guard captureID == capture, isRunning else { return }
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            guard settings.authorizationStatus != .denied, settings.authorizationStatus != .notDetermined else {
+                updateDelivery(.blocked, for: event.id)
+                alertProblem = "系统通知权限未开启。"
+                return
+            }
+
             let content = UNMutableNotificationContent()
-            content.title = kind == .possibleFall ? "疑似跌倒" : "请查看监控"
-            content.body = kind == .possibleFall
-                ? "监控画面检测到有人快速倒下，请查看实时画面。"
-                : "监控画面检测到有人在床和马桶区域之外持续处于低位且没有明显移动。"
+            content.title = event.kind == .possibleFall ? "疑似跌倒" : "请查看监控"
+            content.body = event.kind == .possibleFall
+                ? "检测到疑似跌倒，请查看实时画面。"
+                : "检测到疑似异常，请查看实时画面。"
             content.sound = .default
-            let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+            let request = UNNotificationRequest(identifier: event.id.uuidString, content: content, trigger: nil)
             do {
-                try await UNUserNotificationCenter.current().add(request)
-                guard captureID == capture else { return }
-                alertCount += 1
-                lastAlert = .now
+                try await center.add(request)
+                let soundEnabled = settings.soundSetting == .enabled && settings.authorizationStatus != .provisional
+                updateDelivery(soundEnabled ? .submitted : .silent, for: event.id)
                 alertProblem = nil
             } catch {
-                guard captureID == capture else { return }
-                alertProblem = "\(kind.title)，通知发送失败：\(error.localizedDescription)"
+                updateDelivery(.failed, for: event.id)
+                alertProblem = "\(event.kind.title)，通知提交失败：\(error.localizedDescription)"
             }
         }
     }
@@ -354,7 +472,9 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
     func armSoundTest() async {
         let center = UNUserNotificationCenter.current()
         do {
-            guard try await center.requestAuthorization(options: [.alert, .sound]) else {
+            let authorized = try await center.requestAuthorization(options: [.alert, .sound])
+            await refreshNotificationSettings()
+            guard authorized else {
                 notificationStatus = "请在系统设置中允许此 App 的通知和声音。"
                 return
             }
@@ -494,6 +614,8 @@ struct CareEvent: Identifiable, Codable {
         case lightsOn, lightsOff, toilet, possibleSleep, leftBed, possibleFall, possibleDanger
         case monitoringStarted, monitoringStopped
 
+        var isAlert: Bool { self == .possibleFall || self == .possibleDanger }
+
         var title: String {
             switch self {
             case .lightsOn: "疑似开灯"
@@ -509,9 +631,78 @@ struct CareEvent: Identifiable, Codable {
         }
     }
 
+    enum Delivery: String, Codable {
+        case pending, submitted, silent, blocked, failed, merged
+
+        var label: String {
+            switch self {
+            case .pending: "通知提交结果未确认"
+            case .submitted: "已提交系统通知，响铃情况以设备为准"
+            case .silent: "已提交系统通知，系统未开放声音"
+            case .blocked: "系统通知权限未开启"
+            case .failed: "通知提交失败"
+            case .merged: "已合并到刚才的疑似跌倒通知"
+            }
+        }
+    }
+
     var id = UUID()
     var kind: Kind
     var date: Date
+    var delivery: Delivery? = nil
+    var reviewedAt: Date? = nil
+
+    var requiresReview: Bool { kind.isAlert && delivery != .merged && reviewedAt == nil }
+}
+
+struct CareCoverage: Codable {
+    private var observedMinutes: Set<Int> = []
+    private(set) var lastAnalysis: Date?
+
+    mutating func observe(at date: Date) {
+        let minute = Self.minute(at: date)
+        if observedMinutes.insert(minute).inserted {
+            // Retain enough history for the rolling report and bound the stored data.
+            observedMinutes = observedMinutes.filter { (minute - 1440...minute).contains($0) }
+        }
+        lastAnalysis = date
+    }
+
+    struct Gap: Identifiable {
+        let start: Date
+        let end: Date
+        var id: Date { start }
+    }
+
+    func report(endingAt date: Date) -> (sampled: Int, gaps: [Gap]) {
+        let endMinute = Self.minute(at: date)
+        var sampled = 0
+        var gaps: [Gap] = []
+        var gapStart: Int?
+        for minute in (endMinute - 719)...endMinute {
+            if observedMinutes.contains(minute) {
+                sampled += 1
+                if let start = gapStart {
+                    gaps.append(Gap(start: Self.date(at: start), end: Self.date(at: minute)))
+                    gapStart = nil
+                }
+            } else if gapStart == nil {
+                gapStart = minute
+            }
+        }
+        if let start = gapStart {
+            gaps.append(Gap(start: Self.date(at: start), end: date))
+        }
+        return (sampled, gaps)
+    }
+
+    private static func date(at minute: Int) -> Date {
+        Date(timeIntervalSince1970: Double(minute) * 60)
+    }
+
+    private static func minute(at date: Date) -> Int {
+        Int(floor(date.timeIntervalSince1970 / 60))
+    }
 }
 
 struct CareRegions: Codable, Equatable {
@@ -597,6 +788,8 @@ private struct CareTracker {
     private var toiletArmed = false
     private var resting: (position: CGPoint, start: Date)?
     private var sleepRecorded = false
+    private var continuousSleepEvidence = false
+    private var lastRestingPose: Date?
     private var awayFromBedSince: Date?
     private var floorRest: (position: CGPoint, start: Date)?
     private var floorDangerRecorded = false
@@ -611,6 +804,8 @@ private struct CareTracker {
             toiletExitSince = nil
             toiletArmed = false
             resting = nil
+            lastRestingPose = nil
+            continuousSleepEvidence = false
             awayFromBedSince = nil
             floorRest = nil
         }
@@ -621,7 +816,10 @@ private struct CareTracker {
         guard let pose else {
             toiletSince = nil
             toiletExitSince = nil
-            resting = nil
+            if lastRestingPose.map({ date.timeIntervalSince($0) > 8 }) ?? true {
+                resting = nil
+                continuousSleepEvidence = false
+            }
             awayFromBedSince = nil
             floorRest = nil
             return events
@@ -632,6 +830,20 @@ private struct CareTracker {
         if let event = updateBed(pose, inBed: inBed, at: date) { events.append(event) }
         if let event = updateFloor(pose, outsideCareAreas: !inBed && !atToilet, at: date) { events.append(event) }
         return events
+    }
+
+    func activity(for pose: BodyPose?, regions: CareRegions) -> CareActivity {
+        guard let pose else { return .unclear }
+        if regions.bed?.contains(pose.roomPosition) == true {
+            if continuousSleepEvidence { return .possibleSleep }
+            return pose.verticalFraction <= 0.60 ? .lyingInBed : .inBed
+        }
+        if regions.toilet?.contains(pose.roomPosition) == true { return .atToilet }
+        if pose.verticalFraction <= 0.47 {
+            return regions.fullyConfigured ? .lowOutsideBed : .horizontal
+        }
+        if pose.verticalFraction >= 0.82 { return .upright }
+        return .unclearPosture
     }
 
     private mutating func updateLight(_ level: Double, at date: Date) -> (CareEvent.Kind, Date)? {
@@ -679,6 +891,7 @@ private struct CareTracker {
     private mutating func updateBed(_ pose: BodyPose, inBed: Bool, at date: Date) -> (CareEvent.Kind, Date)? {
         guard inBed else {
             resting = nil
+            continuousSleepEvidence = false
             guard sleepRecorded else { return nil }
             let start = awayFromBedSince ?? date
             awayFromBedSince = start
@@ -688,13 +901,16 @@ private struct CareTracker {
             return (.leftBed, start)
         }
         awayFromBedSince = nil
-        guard !sleepRecorded, pose.verticalFraction <= 0.60 else {
+        guard pose.verticalFraction <= 0.60 else {
             resting = nil
+            continuousSleepEvidence = false
             return nil
         }
+        lastRestingPose = date
         let state = Self.stationary(pose.roomPosition, previous: resting, at: date)
         resting = state
-        guard date.timeIntervalSince(state.start) >= 15 * 60 else { return nil }
+        continuousSleepEvidence = date.timeIntervalSince(state.start) >= 15 * 60
+        guard continuousSleepEvidence, !sleepRecorded else { return nil }
         sleepRecorded = true
         return (.possibleSleep, state.start)
     }
@@ -727,24 +943,62 @@ struct CareReportView: View {
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            let end = context.date
-            let start = end.addingTimeInterval(-12 * 3600)
-            let events = check.careEvents.filter { $0.date >= start }
+            let end = max(context.date, .now)
+            let endMinute = floor(end.timeIntervalSince1970 / 60) * 60
+            let start = Date(timeIntervalSince1970: endMinute - 719 * 60)
+            let events = check.careEvents.filter { (start...end).contains($0.date) }
+            let coverage = check.coverage.report(endingAt: end)
+            let sampled = coverage.sampled
             List {
-                Section {
+                Section("画面记录") {
                     Text("\(start.formatted(date: .abbreviated, time: .shortened)) 至 \(end.formatted(date: .abbreviated, time: .shortened))")
-                    LabeledContent("疑似跌倒", value: "\(count(.possibleFall, in: events)) 次")
-                    LabeledContent("持续低位不动", value: "\(count(.possibleDanger, in: events)) 次")
-                    LabeledContent("马桶区停留", value: "\(count(.toilet, in: events)) 次")
-                    LabeledContent("疑似开灯 / 关灯", value: "\(count(.lightsOn, in: events)) / \(count(.lightsOff, in: events)) 次")
-                    LabeledContent("疑似入睡", value: "\(count(.possibleSleep, in: events)) 次")
-                    if let lastFrame = check.lastBackgroundFrame {
-                        LabeledContent("最近收到画面", value: lastFrame.formatted(date: .omitted, time: .shortened))
+                    if sampled == 0 {
+                        Text("这段时间没有可核实的分析记录。升级后会从第一次收到分析结果开始统计。")
+                    } else {
+                        LabeledContent("有分析结果的分钟", value: "\(sampled) / 720")
+                        LabeledContent("没有分析结果的分钟", value: "\(720 - sampled)")
+                        Text("某一分钟有结果，表示至少成功分析过一帧。画面中可能没有可辨认的人。")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
+                    if let latest = check.coverage.lastAnalysis {
+                        LabeledContent("最近一次分析", value: latest.formatted(date: .abbreviated, time: .shortened))
+                    }
+                }
+                if sampled > 0 && !coverage.gaps.isEmpty {
+                    Section("最近没有分析结果的时段") {
+                        ForEach(Array(coverage.gaps.suffix(5).reversed())) { gap in
+                            if gap.end == end {
+                                LabeledContent("至今无结果", value: gap.start.formatted(date: .abbreviated, time: .shortened))
+                            } else {
+                                Text("\(gap.start.formatted(date: .abbreviated, time: .shortened)) 至 \(gap.end.formatted(date: .abbreviated, time: .shortened))")
+                            }
+                        }
+                        if coverage.gaps.count > 5 {
+                            Text("仅显示最近 5 段，共 \(coverage.gaps.count) 段")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("识别到的事件") {
+                    if sampled == 0 && events.isEmpty {
+                        Text("暂无可统计的记录")
+                    } else {
+                        LabeledContent("疑似跌倒", value: "\(count(.possibleFall, in: events)) 次")
+                        LabeledContent("持续低位不动", value: check.regions.fullyConfigured || count(.possibleDanger, in: events) > 0
+                                       ? "\(count(.possibleDanger, in: events)) 次" : "待设置区域")
+                        LabeledContent("马桶区停留", value: check.regions.fullyConfigured || count(.toilet, in: events) > 0
+                                       ? "\(count(.toilet, in: events)) 次" : "待设置区域")
+                        LabeledContent("疑似开灯 / 关灯", value: "\(count(.lightsOn, in: events)) / \(count(.lightsOff, in: events)) 次")
+                        LabeledContent("疑似入睡", value: check.regions.fullyConfigured || count(.possibleSleep, in: events) > 0
+                                       ? "\(count(.possibleSleep, in: events)) 次" : "待设置区域")
+                    }
+                }
+                Section("最近识别") {
+                    CareActivityRow(observation: check.lastActivity, monitoring: check.isRunning)
                 }
                 Section("事件时间线") {
                     if events.isEmpty {
-                        Text("这段时间没有记录。")
+                        Text(sampled == 0 ? "暂无事件记录" : "已分析的画面中没有识别到事件")
                     }
                     ForEach(events) { event in
                         LabeledContent(event.kind.title, value: event.date.formatted(date: .abbreviated, time: .shortened))
@@ -760,6 +1014,50 @@ struct CareReportView: View {
 
     private func count(_ kind: CareEvent.Kind, in events: [CareEvent]) -> Int {
         events.filter { $0.kind == kind }.count
+    }
+}
+
+struct CareAlertsView: View {
+    @ObservedObject var check: ScreenCheck
+
+    var body: some View {
+        let alerts = check.careEvents.filter { $0.kind.isAlert }
+        let pending = alerts.filter(\.requiresReview)
+        let history = alerts.filter { !$0.requiresReview }
+        List {
+            Section("待查看") {
+                if pending.isEmpty {
+                    Text("暂无待查看告警")
+                }
+                ForEach(pending) { event in
+                    alertRow(event)
+                }
+            }
+            if !history.isEmpty {
+                Section("告警历史") {
+                    ForEach(history) { event in
+                        alertRow(event)
+                    }
+                }
+            }
+        }
+        .navigationTitle("告警记录")
+    }
+
+    private func alertRow(_ event: CareEvent) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(event.kind.title).font(.headline)
+            Text(event.date.formatted(date: .abbreviated, time: .shortened))
+            Text(event.delivery?.label ?? "旧版本未记录通知提交结果")
+            if let reviewedAt = event.reviewedAt {
+                Text("已查看 · \(reviewedAt.formatted(date: .abbreviated, time: .shortened))")
+            }
+            if event.requiresReview {
+                Button("标为已查看") { check.reviewAlert(event.id) }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .foregroundStyle(.primary)
     }
 }
 
@@ -840,5 +1138,89 @@ struct CareCalibrationView: View {
         let a = normalized(gesture.startLocation)
         let b = normalized(gesture.location)
         return CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+    }
+}
+
+enum CareActivity: String {
+    case lyingInBed = "在床上躺卧"
+    case possibleSleep = "疑似入睡"
+    case inBed = "在床区，身体直起或坐卧"
+    case atToilet = "在马桶区域"
+    case moving = "在画面中移动"
+    case upright = "身体直立或坐直"
+    case lowOutsideBed = "在床区外呈低位姿态"
+    case horizontal = "检测到横向姿态"
+    case unclearPosture = "看到人，暂时无法判断姿态"
+    case unclear = "暂时看不清单人姿态"
+
+    var detail: String? {
+        switch self {
+        case .lyingInBed: "目前看到躺卧，是否睡着暂无法确认。"
+        case .possibleSleep: "床区躺卧且约 15 分钟无明显动作，按画面估计。"
+        case .atToilet: "根据位置识别，无法确认正在如厕。"
+        case .unclear: "光线不足、被褥遮挡或画面中有多人时，可能无法判断。"
+        default: nil
+        }
+    }
+}
+
+struct CareActivityObservation {
+    let activity: CareActivity
+    let date: Date
+}
+
+private struct CareActivityTracker {
+    private var previous: (point: CGPoint, date: Date)?
+    private var pending: (activity: CareActivity, count: Int)?
+    private var displayed: CareActivity?
+
+    mutating func observe(_ measured: CareActivity, pose: BodyPose?, at date: Date) -> CareActivityObservation? {
+        if let previous, date.timeIntervalSince(previous.date) > 3.5 { self = CareActivityTracker() }
+        var activity = measured
+        if let pose {
+            if activity == .upright || activity == .unclearPosture,
+               let previous,
+               hypot(pose.roomPosition.x - previous.point.x, pose.roomPosition.y - previous.point.y) >= 0.025 {
+                activity = .moving
+            }
+            previous = (pose.roomPosition, date)
+        } else {
+            previous = nil
+        }
+        let count = pending?.activity == activity ? (pending?.count ?? 0) + 1 : 1
+        pending = (activity, min(count, 3))
+        if count >= 2 {
+            displayed = activity
+            return CareActivityObservation(activity: activity, date: date)
+        }
+        // While a different state is uncertain, do not refresh the old state's timestamp.
+        if displayed == activity {
+            return CareActivityObservation(activity: activity, date: date)
+        }
+        return nil
+    }
+}
+
+struct CareActivityRow: View {
+    let observation: CareActivityObservation?
+    let monitoring: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            if let observation {
+                let recent = monitoring && max(context.date, .now).timeIntervalSince(observation.date) < 12
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(observation.activity.rawValue)
+                        .font(.headline)
+                    LabeledContent(recent ? "最近识别" : "最后识别（当前无新结果）",
+                                   value: observation.date.formatted(date: .omitted, time: .standard))
+                    if let detail = observation.activity.detail {
+                        Text(detail).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text(monitoring ? "等待小鹰看看画面中的活动识别结果" : "开始采集后，切回小鹰看看查看监控。")
+            }
+        }
     }
 }
