@@ -132,6 +132,8 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
 
     private var careTracker = CareTracker()
     private var activityTracker = CareActivityTracker()
+    private var presenceRequest: UUID?
+    private var lastActivitySample = Date.distantPast
     private var lastCareSample = -Double.infinity
     private var regionRevision = UUID()
     private var calibrationReadyAt = Date.distantFuture
@@ -326,9 +328,11 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
                 if sampleCare {
                     let events = self.careTracker.update(pose: pose, bedFace: bedFace, brightness: light,
                                                          regions: configuredRegions, at: observedAt)
-                    let activity = self.careTracker.activity(for: pose, bedFace: bedFace, regions: configuredRegions)
-                    if let observation = self.activityTracker.observe(activity, pose: pose, at: observedAt) {
-                        self.lastActivity = observation
+                    if pose != nil || bedFace != nil {
+                        let activity = self.careTracker.activity(for: pose, bedFace: bedFace, regions: configuredRegions)
+                        self.observeActivity(activity, pose: pose, at: observedAt)
+                    } else {
+                        self.checkPersonPresence(in: pixelBuffer, source: configuredRegions.video, at: observedAt)
                     }
                     for event in events {
                         guard event.kind == .possibleDanger else {
@@ -389,7 +393,32 @@ final class ScreenCheck: NSObject, ObservableObject, SCContentSharingPickerObser
     @MainActor
     private func resetActivity() {
         activityTracker = CareActivityTracker()
+        presenceRequest = nil
+        lastActivitySample = .distantPast
         lastActivity = nil
+    }
+
+    @MainActor
+    private func checkPersonPresence(in frame: CVPixelBuffer, source: CGRect?, at date: Date) {
+        guard presenceRequest == nil else { return }
+        let request = UUID()
+        presenceRequest = request
+        Task { [weak self] in
+            let activity = await SceneDetector.personPresence(in: frame, source: source)
+            guard let self, self.presenceRequest == request else { return }
+            self.presenceRequest = nil
+            guard self.isRunning, date >= self.lastActivitySample,
+                  Date.now.timeIntervalSince(date) < 3.5 else { return }
+            self.observeActivity(activity, pose: nil, at: date)
+        }
+    }
+
+    @MainActor
+    private func observeActivity(_ activity: CareActivity, pose: BodyPose?, at date: Date) {
+        lastActivitySample = date
+        if let observation = activityTracker.observe(activity, pose: pose, at: date) {
+            lastActivity = observation
+        }
     }
 
     @MainActor
@@ -1202,9 +1231,46 @@ private enum SceneDetector {
         }
     }
 
-    private static func detect(in image: CGImage, source: CGRect?) throws -> [SceneObject] {
-        guard let model else { throw Failure.modelUnavailable }
-        let normalized = source ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+    static func personPresence(in frame: CVPixelBuffer, source: CGRect?) async -> CareActivity {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let activity: CareActivity
+                do {
+                    activity = try containsPerson(in: frame, source: source) ? .personVisible : .unclear
+                } catch {
+                    activity = .presenceUnavailable
+                }
+                continuation.resume(returning: activity)
+            }
+        }
+    }
+
+    private static func containsPerson(in frame: CVPixelBuffer, source: CGRect?) throws -> Bool {
+        guard let image = CareFrame.thumbnail(frame) else { throw Failure.cropUnavailable }
+        let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let regions: [CGRect]
+        if let source {
+            regions = [source]
+        } else if image.height > image.width {
+            // Overlapping crops retain more detail in stacked portrait video feeds.
+            let offsets: [CGFloat] = [0.05, 0.30, 0.55]
+            regions = offsets.map { CGRect(x: 0, y: $0, width: 1, height: 0.45) } + [full]
+        } else {
+            regions = [full]
+        }
+        for region in regions {
+            let (crop, _) = try croppedImage(image, to: region)
+            if try recognizeObjects(in: crop).contains(where: { observation in
+                guard let label = observation.labels.first else { return false }
+                return label.identifier.lowercased() == "person" && min(observation.confidence, label.confidence) >= 0.35
+            }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func croppedImage(_ image: CGImage, to normalized: CGRect) throws -> (CGImage, CGRect) {
         let width = CGFloat(image.width)
         let height = CGFloat(image.height)
         let limits = CGRect(x: 0, y: 0, width: width, height: height)
@@ -1214,6 +1280,26 @@ private enum SceneDetector {
         guard !frame.isNull, frame.width >= 48, frame.height >= 48, let crop = image.cropping(to: frame) else {
             throw Failure.cropUnavailable
         }
+        return (crop, frame)
+    }
+
+    private static func recognizeObjects(in image: CGImage) throws -> [VNRecognizedObjectObservation] {
+        guard let model else { throw Failure.modelUnavailable }
+        let request = VNCoreMLRequest(model: model)
+        request.imageCropAndScaleOption = .scaleFill
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        try handler.perform([request])
+        guard let observations = request.results as? [VNRecognizedObjectObservation] else {
+            throw Failure.modelUnavailable
+        }
+        return observations
+    }
+
+    private static func detect(in image: CGImage, source: CGRect?) throws -> [SceneObject] {
+        let normalized = source ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let (crop, frame) = try croppedImage(image, to: normalized)
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
 
         func inScreenshot(_ local: CGRect) -> CGRect {
             CGRect(x: (frame.minX + local.minX * frame.width) / width,
@@ -1222,13 +1308,7 @@ private enum SceneDetector {
                 .intersection(normalized)
         }
 
-        let request = VNCoreMLRequest(model: model)
-        request.imageCropAndScaleOption = .scaleFill
-        let handler = VNImageRequestHandler(cgImage: crop, options: [:])
-        try handler.perform([request])
-        guard let observations = request.results as? [VNRecognizedObjectObservation] else {
-            throw Failure.modelUnavailable
-        }
+        let observations = try recognizeObjects(in: crop)
         let commonNames = ["person": "人", "chair": "椅子", "couch": "沙发", "dining table": "桌子",
                            "bottle": "瓶子", "cup": "杯子", "cat": "猫", "dog": "狗",
                            "backpack": "背包", "cell phone": "手机", "cellphone": "手机", "remote": "遥控器", "book": "书",
@@ -1474,7 +1554,9 @@ enum CareActivity: String {
     case lowOutsideBed = "在床区外呈低位姿态"
     case horizontal = "检测到横向姿态"
     case unclearPosture = "看到人，暂时无法判断姿态"
-    case unclear = "暂时看不清单人姿态"
+    case personVisible = "检测到人，姿态不清"
+    case presenceUnavailable = "人员检测暂不可用"
+    case unclear = "暂时未检测到人"
 
     var detail: String? {
         switch self {
@@ -1483,7 +1565,9 @@ enum CareActivity: String {
         case .restingWithCover: "床区看到侧向头脸，身体被遮挡。"
         case .possibleSleepFromFace: "床区侧向头脸约 15 分钟无明显移动，按画面估计。"
         case .atToilet: "根据位置识别，无法确认正在如厕。"
-        case .unclear: "光线不足、被褥遮挡或画面中有多人时，可能无法判断。"
+        case .personVisible: "画面中检测到人，站立、坐卧等状态还无法判断。"
+        case .presenceUnavailable: "人体姿态无法判断，物体模型也未返回可用结果。"
+        case .unclear: "俯拍、遮挡和低光可能导致漏检。"
         default: nil
         }
     }
